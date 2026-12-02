@@ -24,7 +24,8 @@ struct Req {
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     long long think_budget = 0;
     int think_end = -1;
-    int spec = -1;          // spec=0|1: this request drafts or not (-1: as the engine was started)
+    std::vector<int> think_wrap;   // think_wrap=<ids>: forced before think_end when the budget (or WRAP) closes the thinking (hy4; local patch)
+    int spec = -1;         // spec=0|1: this request drafts or not (-1: as the engine was started)
     float conf = -1.0f;     // dspark_conf=F: the drafts' confidence floor for this request (-1: the engine's)
     int lookup = -1;        // suffix_draft=0|1: this request's prompt lookup off / on (-1: as the engine was started)
     int trust = -1;         // lookup_trust=0|1: its trusted rounds without a draft off / on (-1: MAYA_MM3_LOOKUP_TRUST)
