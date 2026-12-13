@@ -1723,6 +1723,9 @@ class StrataEngine:
         also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
         if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
             think += f" think_end_also={also}"
+        wrap = sampling.get("_think_wrap")    # (local patch: maya-hy4's think_wrap, the forced wrap-up before think_end)
+        if think and isinstance(wrap, list) and wrap and all(isinstance(i, int) for i in wrap):
+            think += " think_wrap=" + ",".join(str(i) for i in wrap)
         ink = sampling.get("_think_ink")      # (Inkling 2: its segment's close, ik2's GEN think_*)
         if isinstance(ink, dict):
             think = (f" think_open={ink['open']} think_end={ink['end']} think_soft={ink['soft']} think_hard={ink['hard']}"
@@ -5336,13 +5339,19 @@ class Service:
                     segments.append(fresh)
             if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
-                canon = self._closed_as_rendered(ids, produced, think_end)
+                # (local patch) Hy4: the wrap-up (hy4_wrap_ids) goes in before the close, so the model reads that its
+                # thinking is over and answers - the bare close left it reasoning on in the answer
+                wrap = [t for t in ((sampling or {}).get("_think_wrap") or []) if isinstance(t, int)]
+                canon = None if wrap else self._closed_as_rendered(ids, produced, think_end)
                 if canon is not None:                   # (the engine goes on from a checkpoint inside the answer)
                     produced[:] = canon
                 else:
+                    produced.extend(wrap)
                     produced.append(think_end)
                 sent = len(produced)
                 soft_text = None
+                for t in wrap:
+                    yield t
                 yield think_end
                 if guard is not None:
                     guard.thinking_closed(produced)
@@ -5429,7 +5438,71 @@ class Service:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
+        msg = (sampling or {}).get("reasoning_budget_message") if isinstance(sampling, dict) else None
+        if isinstance(msg, str) and msg.strip() and self.request_think_budget(sampling) and \
+                not getattr(self.template, "hy4", False):   # (Hy4: the engine writes it - hy4_wrap_ids)
+            return self._with_budget_note(answer, cancel, msg.strip())
         return answer
+
+    HY4_WRAP_UP = "I have thought about this long enough; time to give my answer."
+    # the instruction block set off from the reasoning by section breaks, so the model reads it as an instruction and
+    # not as its own thought (MAYA_HY4_WRAP_NOTICE replaces it; "off" leaves only the message)
+    HY4_WRAP_NOTICE = (
+        "[Notice from the system, not part of the reasoning above] The thinking budget for this request is used up, "
+        "so the reasoning ends here. Write the final answer now, using only what has already been worked out above. "
+        "Do not continue, restart or repeat the reasoning in the answer: no further derivations, checks, case lists "
+        "or \"let me\" steps. If the result is incomplete or uncertain, give the best answer available and say "
+        "briefly what is uncertain.")
+
+    def hy4_wrap_ids(self, sampling):
+        """The tokens maya-hy4 forces before </think> when the thinking budget closes it: the notice between section
+        breaks, then the request's reasoning_budget_message (else HY4_WRAP_UP) as the reasoning's last line (clients
+        check that the reasoning ends with it).  [] if the tokenizer cannot make them."""
+        msg = (sampling or {}).get("reasoning_budget_message") if isinstance(sampling, dict) else None
+        msg = msg.strip() if isinstance(msg, str) and msg.strip() else self.HY4_WRAP_UP
+        notice = os.environ.get("MAYA_HY4_WRAP_NOTICE", self.HY4_WRAP_NOTICE).strip()
+        text = "\n\n" + (f"---\n\n{notice}\n\n---\n\n" if notice and notice.lower() != "off" else "") + msg + "\n"
+        try:
+            return [int(i) for i in self.tok.encode(text)]
+        except Exception:
+            return []
+
+    # local patch: llama.cpp's per-request thinking budget.  `reasoning_budget_tokens` (or thinking_token_budget /
+    # thinking_budget / thinking_budget_tokens, as Strata reads them) replaces the run config's thinking_budget for
+    # this request (0: no budget); `reasoning_budget_message` is written into the reasoning where the budget closed it
+    REQUEST_BUDGET_KEYS = ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")
+
+    @classmethod
+    def request_think_budget(cls, sampling):
+        """The request's own thinking budget (0 = none), or None when it names none (or not a whole number)."""
+        s = sampling if isinstance(sampling, dict) else {}
+        for k in cls.REQUEST_BUDGET_KEYS:
+            v = s.get(k)
+            if v is not None:
+                break
+        else:
+            return None
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        if isinstance(v, bool) or not isinstance(v, int):
+            return None
+        return max(0, v)
+
+    def _with_budget_note(self, answer, cancel, msg):
+        """Passes `answer` through; when the thinking budget closed the reasoning (_answer records it under
+        id(cancel)), `msg` goes out as reasoning just before the first answer event (or at the end, with none)."""
+        hits = self.__dict__.setdefault("_budget_hits", {})
+        key = id(cancel)
+        hits.pop(key, None)
+        noted = False
+        try:
+            for kind, x in answer:
+                if not noted and hits.get(key) and (kind != "event" or getattr(x, "kind", None) != "reasoning"):
+                    noted = True
+                    yield "event", Event("reasoning", "\n\n" + msg)
+                yield kind, x
+        finally:
+            hits.pop(key, None)
 
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
@@ -5555,13 +5628,15 @@ class Service:
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
                 in_think = bool(thinking) and self.think_end_id is not None   # (tracked with no budget too, #786)
-                budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
+                req_budget = self.request_think_budget(sampling)   # (local patch: the request's own budget wins)
+                base_budget = self.think_budget if req_budget is None else req_budget
+                budgeted = in_think and base_budget > 0   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
                 # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
                 #  so that a reserve is kept for the answer; without it a small max_tokens or a JSON reply could be
                 #  thought away whole and come back empty, #1397)
-                ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
-                ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
+                ink_tiny = not base_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
+                ink_think = bool(thinking) and bool(self.think_close_ids) and (base_budget > 0 or ink_tiny) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
                 budgeted = budgeted or ink_think
                 # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
@@ -5571,19 +5646,23 @@ class Service:
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
                 # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget or (int(max_new) if ink_think else 0)
+                think_budget = base_budget or (int(max_new) if ink_think else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
                 # budget every level gets; the limits below apply to it alike
                 top = getattr(self, "think_budget_max", 0)
-                if top > think_budget > 0 and max_new and self.asked_max(sampling):
+                if req_budget is None and top > think_budget > 0 and max_new and self.asked_max(sampling):
                     think_budget = min(top, max(think_budget, int(max_new) - THINK_LONG_RESERVE))
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
+                # (local patch) Hy4: the engine forces a short wrap-up before </think> - the request's
+                # reasoning_budget_message, else HY4_WRAP_UP - so a budget-closed thinking is followed by an answer
+                wrap_ids = self.hy4_wrap_ids(sampling) if budgeted and not ink_think and \
+                    getattr(self.template, "hy4", False) else []
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
-                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1)
+                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1 + len(wrap_ids))
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -5600,6 +5679,8 @@ class Service:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if getattr(self, "q4_call_id", None) is not None:
                         sampling["_think_end_also"] = self.q4_call_id
+                    if wrap_ids:
+                        sampling["_think_wrap"] = wrap_ids
                     if soft is not None:
                         sampling["_think_soft"] = soft
                         if getattr(self.template, "deepseek", False) or \
@@ -5733,6 +5814,9 @@ class Service:
                         end_think = bool(in_think and t == self.think_end_id)
                         if end_think:
                             in_think = False
+                            if budgeted and think_budget > 0 and n - 1 >= (soft or think_budget):
+                                # (local patch: run()'s _with_budget_note writes the request's budget message)
+                                self.__dict__.setdefault("_budget_hits", {})[id(cancel)] = True
                             if think_budget > 0 and n == think_budget + 1:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
@@ -6308,6 +6392,58 @@ def json_from_text(text: str) -> str:
     return text
 
 
+class JsonStream:
+    """(local patch) A JSON-mode answer streamed as it is written, cut as json_from_text cuts a whole one: a code fence
+    or a short lead-in before the first { or [ is left out, and so is whatever follows the value's last bracket.  An
+    answer with no { or [ in its first LEAD_MAX characters goes out as it is."""
+    LEAD_MAX = 400
+
+    def __init__(self):
+        self.state, self.lead, self.depth, self.in_str, self.esc = "lead", "", 0, False, False
+
+    def push(self, text: str) -> str:
+        if self.state == "raw":
+            return text
+        if self.state == "after":
+            return ""
+        if self.state == "lead":
+            self.lead += text
+            s = self.lead
+            i = min([k for k in (s.find("{"), s.find("[")) if k >= 0], default=-1)
+            if i < 0:
+                if len(s) > self.LEAD_MAX:
+                    self.state = "raw"
+                    self.lead = ""
+                    return s
+                return ""
+            self.state, self.lead, text = "body", "", s[i:]
+        out = []
+        for ch in text:
+            out.append(ch)
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+            elif ch == '"':
+                self.in_str = True
+            elif ch in "{[":
+                self.depth += 1
+            elif ch in "}]":
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.state = "after"
+                    break
+        return "".join(out)
+
+    def flush(self) -> str:
+        """What is still held at the answer's end: a lead-in that never reached a { or [ (the answer had no JSON)."""
+        s, self.lead = self.lead, ""
+        return s if self.state == "lead" else ""
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads."""
@@ -6323,6 +6459,13 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # response_format json_object / json_schema: the answer is held and its JSON sent alone at the end (Strata #762)
     rf = req.get("response_format")
     json_mode = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
+    # (local patch) a streamed request gets the answer as it is written, as llama.cpp and Strata send it: held, a long
+    # answer sent no byte for minutes (at ~14 tok/s, 8K tokens is past a client's 600 s read timeout), and a client
+    # could not see it loop.  The text goes out as the model writes it (no JSON picked out of it: the client parses
+    # it).  MAYA_JSON_STREAM=0: held as before
+    json_stream = None
+    if json_mode and req.get("stream") and os.environ.get("MAYA_JSON_STREAM", "1") != "0":
+        json_mode, json_stream = False, JsonStream()
     held, held_lp = [], []
     # logprobs (a request that asks): a text chunk's choice carries its tokens' entries - OpenAI's `content` for the
     # answer, and `reasoning_content` (as the delta's field of that name) for the reasoning
@@ -6359,6 +6502,11 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     held.append(ev.text)
                     held_lp += ev.logprobs or []
                     continue
+                if json_stream is not None:
+                    text = json_stream.push(ev.text)
+                    if text:
+                        yield text_chunk({"content": text}, ev.logprobs)
+                    continue
                 yield text_chunk({"content": ev.text}, ev.logprobs)
             elif ev.kind == "late_close":
                 # #1286: the text so far was the thinking, closed late by the model itself.  Held JSON-mode text goes
@@ -6371,6 +6519,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     c = chunk({})
                     c["maya_late_close"] = True
                     yield c
+                if json_stream is not None:              # (the answer's JSON starts after the late close)
+                    json_stream = JsonStream()
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -6385,6 +6535,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         else:
             if held:
                 yield text_chunk({"content": json_from_text("".join(held))}, held_lp)
+            rest = json_stream.flush() if json_stream is not None else ""
+            if rest:
+                yield text_chunk({"content": rest}, None)
             finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
@@ -6392,6 +6545,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "total_tokens": pt + x["completion_tokens"],
                              # the part of the prompt the conversation cache already held (OpenAI's field)
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+            if isinstance(x.get("reasoning_tokens"), int):   # (local patch: OpenAI's field, as Strata reports it)
+                last["usage"]["completion_tokens_details"] = {"reasoning_tokens": x["reasoning_tokens"]}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
