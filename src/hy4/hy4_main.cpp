@@ -483,6 +483,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
+        else if (k == "think_wrap") r.think_wrap = parse_ids(v);
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
@@ -1331,6 +1332,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         long long produced = 0;
         const char* finish = "length";
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
+        bool closing = false;            // (the forced close has begun: `forced` goes out one token a step)
+        std::vector<int> forced;
+        size_t fi = 0;
         int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
         long long d_off = 0, d_acc = 0;
         // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
@@ -1379,13 +1383,21 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 finish = "cancel";
                 break;
             }
-            if (in_think && (produced >= r.think_budget || in.wrap.load()) && tok != r.think_end) tok = r.think_end;
+            // the budget (or WRAP) closes the thinking: think_wrap's tokens (a short wrap-up the model reads, so it
+            // answers instead of reasoning on in the answer) and then think_end, each in place of the sampled token
+            if (in_think && !closing && (produced >= r.think_budget || in.wrap.load()) && tok != r.think_end) {
+                closing = true;
+                forced.assign(r.think_wrap.begin(), r.think_wrap.end());
+                forced.push_back(r.think_end);
+            }
+            if (fi < forced.size()) tok = forced[fi++];
             if (!emit(tok)) break;
             const int64_t pos = (int64_t) state.size();
             // the drafts that can still be answer tokens (max_new, the context, the thinking budget)
             long long room = std::min<long long>(r.max_new - produced, m.max_ctx() - pos - 2);
             if (in_think) room = std::min<long long>(room, r.think_budget - produced);
             if (in_think && in.wrap.load()) room = 0;
+            if (fi < forced.size()) room = 0;   // (no drafts while the close is still being forced)
             int k = 0;
             if (spec && room > 0) {
                 if (!m.draft(tok, pos, (int) std::min<long long>(room, n_draft + extra.now()), floor,
