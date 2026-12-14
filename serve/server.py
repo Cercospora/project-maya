@@ -6392,6 +6392,192 @@ def json_from_text(text: str) -> str:
     return text
 
 
+class StructuredOutputError(RuntimeError):
+    """(local patch) A JSON-mode answer that is not what response_format asked for: HTTP 502 structured_output_failed,
+    as Strata answers; a stream ends with that error object instead of a normal finish."""
+
+
+_NO_JSONSCHEMA_SAID = []
+
+
+def json_prefix_closed(text: str):
+    """(local patch) The JSON text written so far, cut after its last whole value and closed with the brackets still
+    open, and the paths (tuples of keys / indexes) of the containers that were still open there; None before any
+    value (or bracket) has come.  A value still being written (a string without its closing quote, a number that may
+    go on) and a key without its value are left out, so what is checked is only what can no longer change."""
+    stack = []          # [kind "{" / "[", state, current key or index, path of this container]
+    best = None
+    in_str = esc = False
+    key_start = lit = None
+
+    def cut(end):
+        return end, [tuple(e[3]) for e in stack], [e[0] for e in stack]
+
+    def value_done(end):
+        nonlocal best
+        if stack:
+            stack[-1][1] = "comma"
+        best = cut(end)
+
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+                if key_start is not None:
+                    try:
+                        stack[-1][2] = json.loads(text[key_start:i + 1])
+                    except ValueError:
+                        return best and _closed(text, best)
+                    stack[-1][1] = "colon"
+                    key_start = None
+                else:
+                    value_done(i + 1)
+            i += 1
+            continue
+        if lit is not None:
+            if ch in ",}] \t\r\n":
+                value_done(i)
+                lit = None
+            else:
+                i += 1
+                continue
+        if ch == '"':
+            in_str = True
+            if stack and stack[-1][0] == "{" and stack[-1][1] == "key":
+                key_start = i
+        elif ch in "{[":
+            path = (stack[-1][3] + [stack[-1][2]]) if stack else []
+            stack.append([ch, "key" if ch == "{" else "value", 0 if ch == "[" else None, path])
+            best = cut(i + 1)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            value_done(i + 1)
+        elif ch == ":":
+            if stack and stack[-1][1] == "colon":
+                stack[-1][1] = "value"
+        elif ch == ",":
+            if stack:
+                if stack[-1][0] == "[":
+                    stack[-1][2] += 1
+                    stack[-1][1] = "value"
+                else:
+                    stack[-1][1] = "key"
+        elif not ch.isspace():
+            lit = i
+        i += 1
+    return best and _closed(text, best)
+
+
+def _closed(text, best):
+    end, open_paths, kinds = best
+    return text[:end] + "".join("}" if k == "{" else "]" for k in reversed(kinds)), set(open_paths)
+
+
+class StructuredCheck:
+    """(local patch) The check a request's response_format asks for (None from of() when it asks for none).
+
+    final(text, finish): what is wrong with the whole answer, or None.  json_schema is checked against its schema
+    (jsonschema; without the package only that it is one JSON object, said once); json_object: one JSON object; an
+    answer cut short (finish_reason other than stop) fails, its JSON being incomplete.
+
+    early(text): what is already wrong with the JSON written so far in a way no later text can fix, or None; checked
+    every EVERY characters.  An error on a whole value counts (a wrong type, a value outside its enum, a string too
+    long, a complete object that lacks a required field, ...); on a container still open only those that more text
+    cannot undo (its type, a property it may not have, too many items or properties, duplicate items).  A required
+    property missing from an object still open is left to final()."""
+    EVERY = 64
+    MESSAGE_MAX = 300                  # (jsonschema quotes the value: a long list would fill the error)
+    OPEN_FINAL = {"type", "additionalProperties", "unevaluatedProperties", "propertyNames", "maxItems",
+                  "maxProperties", "uniqueItems", "additionalItems", "unevaluatedItems"}
+
+    def __init__(self, kind, validator):
+        self.kind, self.validator = kind, validator
+        self.text, self.size, self.checked = [], 0, 0
+
+    @classmethod
+    def of(cls, req: dict):
+        """A schema jsonschema calls invalid is a ValueError, so the request is refused before the model runs."""
+        rf = req.get("response_format")
+        if not isinstance(rf, dict) or rf.get("type") not in ("json_object", "json_schema"):
+            return None
+        spec = rf.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else rf.get("schema")
+        validator = None
+        if rf["type"] == "json_schema" and isinstance(schema, dict):
+            try:
+                from jsonschema import validators
+                from jsonschema.exceptions import SchemaError
+            except ImportError:
+                if not _NO_JSONSCHEMA_SAID:
+                    _NO_JSONSCHEMA_SAID.append(True)
+                    print('[maya] response_format json_schema: the Python package jsonschema is not installed, so '
+                          'answers are only checked to be one JSON object (python -m pip install "jsonschema>=4.23,<5")',
+                          flush=True)
+            else:
+                try:
+                    vcls = validators.validator_for(schema)
+                    vcls.check_schema(schema)
+                except SchemaError as e:
+                    raise ValueError(f"invalid response_format schema: {e.message}") from None
+                validator = vcls(schema)
+        return cls(rf["type"], validator)
+
+    @staticmethod
+    def _say(error, early=False):
+        path = "/" + "/".join(str(p) for p in error.absolute_path)
+        message = error.message if len(error.message) <= StructuredCheck.MESSAGE_MAX else \
+            error.message[:StructuredCheck.MESSAGE_MAX] + "..."
+        return f"model output failed the JSON Schema at {path}: {message}" + \
+            (" (found while the answer was being written; the model was stopped)" if early else "")
+
+    def final(self, text: str, finish) -> str | None:
+        if finish not in (None, "stop"):
+            return f"structured output was incomplete (finish_reason={finish}); increase the output budget"
+        try:
+            value = json.loads(text)
+        except ValueError as e:
+            return f"model did not return valid JSON: {e}"
+        if self.validator is None:
+            return None if isinstance(value, dict) else "the answer is not a JSON object"
+        try:
+            error = next(self.validator.iter_errors(value), None)
+        except Exception as e:                      # (a schema jsonschema accepted but cannot apply)
+            return f"could not validate structured output: {e}"
+        return None if error is None else self._say(error)
+
+    def early(self, text: str) -> str | None:
+        self.text.append(text)
+        self.size += len(text)
+        if self.validator is None or self.size - self.checked < self.EVERY:
+            return None
+        self.checked = self.size
+        return self.problem_so_far()
+
+    def problem_so_far(self) -> str | None:
+        closed = json_prefix_closed("".join(self.text))
+        if not closed:
+            return None
+        doc, open_paths = closed
+        try:
+            value = json.loads(doc)
+        except ValueError:
+            return None
+        try:
+            for error in self.validator.iter_errors(value):
+                if tuple(error.absolute_path) not in open_paths or error.validator in self.OPEN_FINAL:
+                    return self._say(error, early=True)
+        except Exception:
+            return None
+        return None
+
+
 class JsonStream:
     """(local patch) A JSON-mode answer streamed as it is written, cut as json_from_text cuts a whole one: a code fence
     or a short lead-in before the first { or [ is left out, and so is whatever follows the value's last bracket.  An
@@ -6467,6 +6653,20 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     if json_mode and req.get("stream") and os.environ.get("MAYA_JSON_STREAM", "1") != "0":
         json_mode, json_stream = False, JsonStream()
     held, held_lp = [], []
+    # (local patch) the answer's JSON is checked as it is written (StructuredCheck.early: a break no later text can mend
+    # stops the model at once) and at its end (a whole reply before it goes out: 502; a stream after what it sent: it
+    # ends with the error object, and the client drops what it got).  A held reply is followed through a JsonStream
+    # of its own, so both check the same text.
+    check = StructuredCheck.of(req)
+    sent_json = []
+    shadow = JsonStream() if json_mode and check is not None else None
+
+    def failed(problem):
+        # (the log is written in the console's code page: the model's text may not fit it)
+        print("[maya] structured output failed: " + problem.encode("ascii", "backslashreplace").decode("ascii"),
+              flush=True)
+        cancel.set()                                   # (the engine stops: nobody takes this answer)
+        return StructuredOutputError(problem)
     # logprobs (a request that asks): a text chunk's choice carries its tokens' entries - OpenAI's `content` for the
     # answer, and `reasoning_content` (as the delta's field of that name) for the reasoning
     want_lp = logprobs_asked(req) is not None
@@ -6501,10 +6701,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 if json_mode:
                     held.append(ev.text)
                     held_lp += ev.logprobs or []
+                    if shadow is not None and not calls:
+                        seen = shadow.push(ev.text)
+                        problem = check.early(seen) if seen else None
+                        if problem:
+                            raise failed(problem)
                     continue
                 if json_stream is not None:
                     text = json_stream.push(ev.text)
                     if text:
+                        sent_json.append(text)
+                        problem = check.early(text) if check is not None and not calls else None
+                        if problem:
+                            raise failed(problem)
                         yield text_chunk({"content": text}, ev.logprobs)
                     continue
                 yield text_chunk({"content": ev.text}, ev.logprobs)
@@ -6521,6 +6730,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                     yield c
                 if json_stream is not None:              # (the answer's JSON starts after the late close)
                     json_stream = JsonStream()
+                    sent_json.clear()
+                if check is not None:                     # (what came before was the thinking: checked afresh)
+                    check = StructuredCheck.of(req)
+                    shadow = JsonStream() if shadow is not None else None
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -6533,11 +6746,21 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield chunk({"tool_calls": [{"index": calls, **ev.call.to_openai()}]})
                 calls += 1
         else:
-            if held:
-                yield text_chunk({"content": json_from_text("".join(held))}, held_lp)
+            if json_mode:
+                whole = json_from_text("".join(held))
+                problem = check.final(whole, x.get("finish")) if check is not None and not calls else None
+                if problem:
+                    raise failed(problem)
+                if held:
+                    yield text_chunk({"content": whole}, held_lp)
             rest = json_stream.flush() if json_stream is not None else ""
             if rest:
+                sent_json.append(rest)
                 yield text_chunk({"content": rest}, None)
+            if json_stream is not None and check is not None and not calls:
+                problem = check.final("".join(sent_json), x.get("finish"))
+                if problem:
+                    raise failed(problem)
             finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
@@ -7896,6 +8119,9 @@ def make_handler(svc: Service):
                     self._json(404, {"error": {"message": "not found"}})
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
+            except StructuredOutputError as e:               # (local patch: a whole reply that failed its check)
+                self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
+                                           "message": str(e)}})
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
@@ -8256,6 +8482,12 @@ def make_handler(svc: Service):
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 err = {"error": {"type": "server_error", "message": died_text(e)}}
+                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            except StructuredOutputError as e:               # (local patch) the streamed JSON failed its check: the
+                cancel.set()                                 # error object instead of a normal finish
+                chunks.close()
+                err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
+                                 "message": str(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
