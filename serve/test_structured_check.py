@@ -2,9 +2,13 @@
 
     python -m unittest serve.test_structured_check -v
 """
+import threading
+import types
 import unittest
 
-from serve.server import StructuredCheck, json_prefix_closed
+from serve.frontend import Event
+from serve.server import StructuredCheck, StructuredOutputError, json_prefix_closed, openai_chunks, \
+    structured_error_body
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["flag", "description", "script"],
           "properties": {"flag": {"type": "string", "enum": ["none", "nsfw"]},
@@ -113,6 +117,70 @@ class Early(unittest.TestCase):
         c = check()
         self.assertIsNone(c.early('{"flag": "maybe", '))   # (fewer than EVERY characters yet)
         self.assertIsNotNone(c.problem_so_far())
+
+
+class Usage(unittest.TestCase):
+    """A failed check's error carries the answer's usage (mail #106: a length cut said nothing of what it spent)."""
+    DONE = {"finish": "stop", "completion_tokens": 120, "reasoning_tokens": 40, "reused": 7}
+
+    def run_chunks(self, pieces, done, stream=True, after=()):
+        """openai_chunks over a fake run: `pieces` of answer text, then `after` (what the engine still wrote once
+        cancelled), then its done; the error raised (or None) and the pieces of `after` the run gave out."""
+        given = []
+
+        def run():
+            for p in pieces:
+                yield "event", Event("content", p)
+            for p in after:
+                given.append(p)
+                yield "event", Event("content", p)
+            yield "done", done
+
+        req = {"stream": stream, "response_format": {"type": "json_schema", "json_schema": {"name": "t",
+                                                                                            "schema": SCHEMA}}}
+        svc = types.SimpleNamespace(model="m")
+        try:
+            for _ in openai_chunks(svc, req, list(range(50)), False, None, 100, threading.Event(), run=run()):
+                pass
+        except StructuredOutputError as e:
+            return e, given
+        return None, given
+
+    def test_a_length_cut_says_what_it_spent(self):
+        e, _ = self.run_chunks(['{"flag": "none", "description": "d", "script": [{"line": "a"}'],
+                               dict(self.DONE, finish="length"))
+        self.assertIn("incomplete", str(e))
+        self.assertEqual(e.usage, {"prompt_tokens": 50, "completion_tokens": 120, "total_tokens": 170,
+                                   "prompt_tokens_details": {"cached_tokens": 7},
+                                   "completion_tokens_details": {"reasoning_tokens": 40}})
+        # the structured-output standard's v1 error
+        body = structured_error_body(e)
+        self.assertEqual((body["error"]["reason"], body["error"]["finish_reason"]), ("cut_off", "length"))
+        self.assertEqual(body["raw"], '{"flag": "none", "description": "d", "script": [{"line": "a"}')
+
+    def test_a_held_reply_too(self):
+        e, _ = self.run_chunks(['{"flag": "none"'], dict(self.DONE, finish="length"), stream=False)
+        self.assertEqual(e.usage["completion_tokens"], 120)
+
+    def test_an_early_stop_waits_for_the_engines_count(self):
+        bad = '{"flag": "maybe", "description": "' + "x" * 80
+        e, given = self.run_chunks([bad], dict(self.DONE, finish="cancel", completion_tokens=33),
+                                   after=["more", "text"])
+        self.assertIn("/flag", str(e))
+        self.assertEqual(given, ["more", "text"])             # (drained to the run's done, its text dropped)
+        self.assertEqual(e.usage["completion_tokens"], 33)
+        body = structured_error_body(e)
+        self.assertEqual((body["error"]["reason"], body["error"]["path"], body["error"]["finish_reason"]),
+                         ("schema", "/flag", "check"))
+        self.assertTrue(body["raw"].startswith('{"flag": "maybe"'))
+
+    def test_the_error_body(self):
+        body = structured_error_body(StructuredOutputError("bad", {"completion_tokens": 3}))
+        self.assertEqual(body["error"]["code"], "structured_output_failed")
+        self.assertEqual(body["usage"], {"completion_tokens": 3})
+        # (the standard: usage is always there, 0s when unknown; raw too, None when unknown)
+        bare = structured_error_body(StructuredOutputError("bad"))
+        self.assertEqual((bare["usage"]["completion_tokens"], bare["raw"]), (0, None))
 
 
 if __name__ == "__main__":

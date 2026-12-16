@@ -6604,7 +6604,39 @@ def json_from_text(text: str) -> str:
 
 class StructuredOutputError(RuntimeError):
     """(local patch) A JSON-mode answer that is not what response_format asked for: HTTP 502 structured_output_failed,
-    as Strata answers; a stream ends with that error object instead of a normal finish."""
+    as Strata answers; a stream ends with that error object instead of a normal finish.  `usage`: what the answer
+    spent (OpenAI's usage object, as its last chunk would have carried it), sent beside the error; None when unknown."""
+
+    def __init__(self, problem: str, usage: dict | None = None, raw: str | None = None):
+        super().__init__(problem)
+        self.usage = usage
+        self.raw = raw
+
+
+def structured_error_reason(message: str):
+    """(reason, path, finish_reason) of the structured-output standard v1 (projects/llm-gateway/docs/structured-output,
+    section 4) for one of StructuredCheck's messages."""
+    if "incomplete (finish_reason=" in message:
+        return "cut_off", None, message.split("finish_reason=", 1)[1].split(")", 1)[0]
+    finish = "check" if "while the answer was being written" in message else "stop"
+    if "failed the JSON Schema at " in message:
+        path = message.split("failed the JSON Schema at ", 1)[1].split(":", 1)[0].strip()
+        return "schema", "" if path == "/" else path, finish
+    if "not a JSON object" in message or "could not validate" in message:
+        return "schema", "", finish
+    return "invalid_json", None, finish
+
+
+def structured_error_body(e: StructuredOutputError) -> dict:
+    """(local patch) The structured-output standard's v1 error for a failed JSON check - a 502's body and a stream's
+    last chunk: `reason`, `path`, `finish_reason`, and beside the error the answer's usage (top level, where a chunk
+    carries it) and its raw text."""
+    reason, path, finish = structured_error_reason(str(e))
+    body = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e),
+                      "reason": reason, "path": path, "finish_reason": finish}}
+    body["usage"] = getattr(e, "usage", None) or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    body["raw"] = getattr(e, "raw", None)
+    return body
 
 
 _NO_JSONSCHEMA_SAID = []
@@ -6871,12 +6903,32 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     sent_json = []
     shadow = JsonStream() if json_mode and check is not None else None
 
-    def failed(problem):
+    def usage_of(done):
+        pt = done.get("prompt_tokens", len(ids))       # after MCP rounds: the last round's prompt
+        n = done.get("completion_tokens") or 0
+        u = {"prompt_tokens": pt, "completion_tokens": n, "total_tokens": pt + n,
+             # the part of the prompt the conversation cache already held (OpenAI's field)
+             "prompt_tokens_details": {"cached_tokens": done.get("reused") or 0}}
+        if isinstance(done.get("reasoning_tokens"), int):   # (local patch: OpenAI's field, as Strata reports it)
+            u["completion_tokens_details"] = {"reasoning_tokens": done["reasoning_tokens"]}
+        return u
+
+    def failed(problem, done=None):
         # (the log is written in the console's code page: the model's text may not fit it)
         print("[maya] structured output failed: " + problem.encode("ascii", "backslashreplace").decode("ascii"),
               flush=True)
         cancel.set()                                   # (the engine stops: nobody takes this answer)
-        return StructuredOutputError(problem)
+        if done is None:
+            # (local patch) stopped while it was writing: the engine ends at once on the cancel, and the run's own
+            # "done" carries what it spent - drained here (its text dropped) so the error can say it
+            try:
+                for k, v in events:
+                    if k == "done":
+                        done = v
+            except Exception as e:                     # (the usage is a courtesy: never hide the check's error)
+                print(f"[maya] structured output failed: no usage ({e})", flush=True)
+        raw = "".join(sent_json) if json_stream is not None else "".join(held)   # (what the model had written)
+        return StructuredOutputError(problem, usage_of(done) if isinstance(done, dict) else None, raw)
     # logprobs (a request that asks): a text chunk's choice carries its tokens' entries - OpenAI's `content` for the
     # answer, and `reasoning_content` (as the delta's field of that name) for the reasoning
     want_lp = logprobs_asked(req) is not None
@@ -6889,7 +6941,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c["choices"][0]["logprobs"] = lp
         return c
 
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel):
+    events = iter(run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel))
+    for kind, x in events:
         # ^ kind "ping": x carries the prompt's progress (total, cache, processed, time_ms) while the engine reads,
         #   or None while this request just waits (queued again, an MCP round's engine work)
         if kind == "ping":
@@ -6960,7 +7013,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 whole = json_from_text("".join(held))
                 problem = check.final(whole, x.get("finish")) if check is not None and not calls else None
                 if problem:
-                    raise failed(problem)
+                    raise failed(problem, x)
                 if held:
                     yield text_chunk({"content": whole}, held_lp)
             rest = json_stream.flush() if json_stream is not None else ""
@@ -6970,16 +7023,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             if json_stream is not None and check is not None and not calls:
                 problem = check.final("".join(sent_json), x.get("finish"))
                 if problem:
-                    raise failed(problem)
+                    raise failed(problem, x)
             finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
-            pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
-            last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
-                             "total_tokens": pt + x["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
-            if isinstance(x.get("reasoning_tokens"), int):   # (local patch: OpenAI's field, as Strata reports it)
-                last["usage"]["completion_tokens_details"] = {"reasoning_tokens": x["reasoning_tokens"]}
+            last["usage"] = usage_of(x)
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
@@ -8330,8 +8377,7 @@ def make_handler(svc: Service):
             except BadBody as e:
                 self._fail(e.status, "invalid_request_error", str(e))
             except StructuredOutputError as e:               # (local patch: a whole reply that failed its check)
-                self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
-                                           "message": str(e)}})
+                self._json(502, structured_error_body(e))
             except (JobError, StoreBusy) as e:
                 self._fail(getattr(e, "status", 503), "server_error", str(e))
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
@@ -8696,9 +8742,7 @@ def make_handler(svc: Service):
             except StructuredOutputError as e:               # (local patch) the streamed JSON failed its check: the
                 cancel.set()                                 # error object instead of a normal finish
                 chunks.close()
-                err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
-                                 "message": str(e)}}
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(structured_error_body(e)).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
