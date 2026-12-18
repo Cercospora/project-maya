@@ -4,6 +4,421 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.29 - 2026-12-18
+
+Interactive setup now lets you choose between **Mistral 5 Nano · Maya-L, Maya-M, and Maya-S** (and `--import-model` recognizes all three sizes), and the **Monitor** page now shows live VRAM hit rate, expert tier residency, and the per-GPU VRAM map for Mistral 5 Nano in single-GPU, mixed-GPU, pipeline, and tensor-parallel setups. Model outputs remain bit-exact against v1.2.28 across every backend, and all other models and engines are unchanged.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Setup & Monitor
+- **Interactive size picker and `--import-model` support:** running setup with `--model nemochonk` now offers **Maya-L** (`MXFP4`, lossless), **Maya-M** (`IQ3_S`, KL `0.0197`), and **Maya-S** (`IQ2_M`, KL `0.0444`), recommending the largest size that fits your PC's combined VRAM and RAM while keeping Maya-L as the default wherever it fits. Passing `--model nemochonk-maya-l` / `nemochonk-maya-m` / `nemochonk-maya-s` (or `--nemochonk-quant`) skips the prompt and selects that size directly; `--model-dir` infers the size from local GGUF filenames, and `--import-model` recognizes all three sizes and the vision file (#1849, thanks needmorevram).
+- **Live Monitor expert tiers and per-GPU VRAM map:** the Mistral 5 Nano engine now reports live expert tier metrics (`vram_hit`, RAM/disk fetches, promotions, resident expert counts and GiB) in `STAT` lines and emits per-GPU VRAM breakdown lines at startup so the Monitor's "What fills the GPU" map fills cleanly across single-GPU, mixed-GPU (discrete lead + unified-memory helper), pipeline-parallel, and tensor-parallel setups (#1848, thanks needmorevram).
+
+## v1.2.28 - 2026-12-18
+
+Major speed-ups for **Mistral 5 Nano · Maya-M (`IQ3_S`, KL `0.0197`)** and **Maya-S (`IQ2_M`, KL `0.0444`)** across AMD, NVIDIA, and Intel Arc (bringing both up to or past Maya-L on most setups while keeping Maya-L bit-exact), full 16-bit (`f16`) KV cache by default at every context length, and live MTP drafting acceptance in the Monitor. All other models and engines are unchanged from v1.2.27.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M and Maya-S speed-ups
+- **Faster CPU and GPU IQ kernels across AMD, NVIDIA, and Intel Arc:** upgraded CPU IQ expert matvecs (`block_q8_K`, AVX-VNNI, AVX-512 VBMI+VNNI), grouped WMMA prefill and LDS decode kernels on AMD (HIP) and NVIDIA (CUDA), and native Xe2 XMX prefill + SG=16 decode kernels on Intel Arc (SYCL). Lossless Maya-L (`MXFP4`) outputs remain bit-exact against v1.2.27 on every platform.
+- **Measured `v1.2.28` performance vs Maya-L (MTP on by default; plain in parentheses):**
+  - **AMD Gorgon Halo + RX 7900 XTX mixed:** **Maya-M** `114.9 tok/s` (`79.3` plain), `3,592` 2K / `3,025` 8K prompt (`+14%` MTP decode over Maya-L); **Maya-S** `106.9 tok/s` (`78.3` plain), `3,511` 2K / `2,976` 8K prompt (`+6%` MTP decode over Maya-L).
+  - **AMD RX 7900 XTX alone:** **Maya-M** `96.7 tok/s` (`57.5` plain), `2,266` 2K / `2,133` 8K prompt (`+15%` MTP decode and `+19%` 2K prompt over Maya-L); **Maya-S** `89.4 tok/s` (`57.5` plain), `2,389` 2K / `2,186` 8K prompt (`+6%` MTP decode and `+26%` 2K prompt over Maya-L).
+  - **AMD Gorgon Halo (UMA):** **Maya-M** `46.2 tok/s` (`30.7` plain), `1,383` 2K / `1,288` 8K prompt (`+50%` MTP decode over Maya-L); **Maya-S** `45.7 tok/s` (`30.6` plain), `1,344` 2K / `1,259` 8K prompt (`+48%` MTP decode over Maya-L).
+  - **NVIDIA 3× Tesla V100 (`TP=3`):** **Maya-M** `149.3 tok/s` (`106.7` plain), `1,521` 2K / `1,390` 8K prompt (`+6%` MTP decode and `+14%` 2K prompt over Maya-L); **Maya-S** `148.0 tok/s` (`109.4` plain), `1,505` 2K / `1,397` 8K prompt (`+5%` MTP decode and `+13%` 2K prompt over Maya-L).
+  - **NVIDIA 2× Tesla V100 (`PP=2`):** **Maya-S** `93.8 tok/s` (`71.2` plain), `1,484` 2K / `1,308` 8K prompt; **Maya-M** `91.1 tok/s` (`69.6` plain), `1,497` 2K / `1,318` 8K prompt.
+  - **NVIDIA 1× Tesla V100 offload:** **Maya-S** `66.8 tok/s` (`52.0` plain), `1,180` 2K / `1,037` 8K prompt (`+26%` plain decode and `+21%` 2K prompt over Maya-L); **Maya-M** `57.4 tok/s` (`46.3` plain), `825` 2K / `784` 8K prompt (`+12%` plain decode over Maya-L).
+  - **Intel Arc B580 (12 GB + 64 GB RAM, WSL2 56 GiB):** **Maya-M** `27.3 tok/s` (`22.9` plain, up to `33.7 tok/s` sustained on long answers), `365` 2K / `311` 8K prompt. **Windows 11:** **Maya-M** `23.2 tok/s` MTP (`283` 8K prompt).
+
+### KV cache default & Monitor
+- **Full 16-bit (`f16`) KV cache at every context length:** Mistral 5 Nano now keeps its KV cache at full 16-bit precision at every context length (`q8` stays available with `--kv q8`). `f16` KV takes `2.81 GiB` at 256K and `11.25 GiB` at 1M; re-running setup on a previous `q8` config switches it back to `f16` with a short notice.
+- **Live drafting acceptance in the Monitor:** Monitor now shows live drafting acceptance percentage during Mistral 5 Nano MTP answers (#1843, thanks josejavierlizano-wq).
+
+## v1.2.27 - 2026-12-18
+
+Enabled Intel Level Zero immediate command lists by default when starting Intel Arc (SYCL) engines on Linux and WSL2, and restored the Intel Arc (SYCL) build on Windows. Windows, NVIDIA (CUDA), AMD (HIP), and CPU runtime launches are unchanged.
+
+### Intel Arc (Linux / WSL2) launcher update
+- **Immediate command lists enabled out of the box on Linux / WSL2:** `maya.py` and `serve/server.py` now set `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` and `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` automatically on Linux / WSL2 SYCL spawns unless already set in your shell environment or config.
+- **Measured with the default launcher on Mistral 5 Nano · Maya-L (`60.0 GB`, Arc B580 12 GB + 64 GB host RAM, 56 GiB WSL2 memory, model on Linux ext4):** `28.1 tok/s` plain / `31.3 tok/s` with MTP and `392 tok/s` 2K prompt (requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig`, e.g. `memory=56GB`, and storing the model on the Linux ext4 disk `~/maya-models`).
+
+### Fixes
+- **Fixed:** Intel Arc on Windows builds again (v1.2.26).
+
+## v1.2.26 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S** (`IQ2_M`, `38.6 GB` single GGUF file with built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-s`), opt-in refusal ablation for Mistral 5 Nano (Maya-L, Maya-M, and Maya-S), major Linux / WSL2 Intel Arc speed-ups on Maya-L, and a fix for 3-GPU tensor-parallel startup on Maya-M. Maya-L stays the default where it fits; all other models are unchanged from v1.2.25.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-S
+- **Compact single-file quant:** `38.6 GB` (`36.0 GiB`) in a single GGUF file (`IQ2_M` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L and Maya-M. Held-out KL divergence against Maya-L: **`0.0444`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L (`60.0 GB`) and Maya-M (`45.9 GB`) do not fit — about `38.6 GB` of weights (`48–56 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. On NVIDIA Tesla V100 (`1×`, `2× PP`, `3× TP`), Maya-S matches or edges out Maya-L in both decoding and 2K prompt reading; on AMD it answers faster with MTP on Gorgon Halo (`+43%`), Halo + RX 7900 XTX (`+4%`), and RX 7900 XTX (`+9%`).
+- **Measured performance on Maya-S (`maya-nemochonk`):**
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100):** **3× V100 (`TP=3`)** `109.1 tok/s` plain / `144.4 tok/s` med (`156.9` peak) with MTP (`1,472 tok/s` 2K / `1,363 tok/s` 8K prompt); **2× V100 (`PP=2`)** `69.9 tok/s` plain / `90.8 tok/s` med (`95.5` peak) with MTP (`1,404 tok/s` 2K / `1,284 tok/s` 8K prompt); **1× V100 offload** (warm `.nc_eprof`) `45.0 tok/s` plain / `60.7 tok/s` med (`66.8` peak) with MTP (`1,053 tok/s` 2K / `913 tok/s` 8K prompt; cold `43.2 / 55.4`).
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.2 tok/s` plain / `105.6 tok/s` with MTP (`+4%` over Maya-L; `1,858 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.2 tok/s` plain / `44.3 tok/s` with MTP (`+35%` / `+43%` over Maya-L; `807 tok/s` 2K prompt); **RX 7900 XTX alone** `57.3 tok/s` plain / `91.4 tok/s` with MTP (`+9%` over Maya-L; `1,729 tok/s` cold / `1,432 tok/s` warm 2K prompt).
+  - **Intel Arc (SYCL):** not measured on Maya-S in this release (SYCL IQ2/IQ3 kernels passed synthetic verification; Maya-L stays the default on Intel Arc where it fits).
+- **Install:** `./setup.sh --model nemochonk-maya-s` (Windows: `START-MAYA.bat --model nemochonk-maya-s`), or install from the **Models** page in the browser.
+
+### Refusal ablation (opt-in)
+- **Refusal ablation for Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, opt-in):** Maya's own direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) is in the model's repo; setup downloads it (pinned by commit and SHA-256) and the Models page shows its switch. It is off until you switch it on (the Models page, or a request's `"ablate"`), and with it off the answers are bit-identical to plain runs across NVIDIA, AMD, and Intel Arc. On our held-out test prompts, refused requests went from `100%` to `3.9%` with thinking off (`0%` false refusals on ordinary prompts on Maya-L and Maya-S, `1.0%` on Maya-M) and from `95.8%` to `4.2–12.5%` with thinking on (`0%` false refusals on ordinary prompts across all three sizes).
+
+### Intel Arc (Linux / WSL2) speed-ups on Mistral 5 Nano (`maya-nemochonk`)
+- **Much faster Linux / WSL2 performance on Maya-L** (`Arc B580` 12 GB + 64 GB host RAM).
+- **Measured with the default launcher on Maya-L (`60.0 GB`) at 56 GiB WSL2 memory with the model on the Linux ext4 disk:** `24.9 tok/s` plain / `25.8 tok/s` with MTP and `252 tok/s` 2K prompt (up to `29.4` plain / `33.0` MTP / `394 tok/s` warm 2K with `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1`). Achieving the 56 GiB figures requires raising the WSL2 memory limit in `%UserProfile%\.wslconfig` (for example `memory=56GB` on a 64 GB PC) and storing the model on the Linux ext4 disk (`~/maya-models`, which setup already defaults to on WSL2).
+
+### Fixes
+- **Fixed:** Maya-M no longer fails to start on three GPUs in tensor-parallel mode (v1.2.25). Verified on 3× Tesla V100 (`TP=3`): Maya-M `106.1 tok/s` plain / `147.2 tok/s` MTP (`1,471 tok/s` 2K), Maya-S `109.1 tok/s` plain / `144.4 tok/s` MTP (`1,472 tok/s` 2K), and Maya-L bit-exact unchanged.
+
+## v1.2.25 - 2026-12-18
+
+Added **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M** (`IQ3_S` routed experts + `Q8_0` dense weights + built-in MTP) to setup and the Models page (`--setup --model nemochonk-maya-m`). Maya-L and all other models are unchanged from v1.2.24.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) · Maya-M
+- **Smaller quant, very close to Maya-L:** `45.9 GB` (`42.8 GiB`) across 2 GGUF shards (`IQ3_S` routed experts, `Q8_0` dense weights, inline MTP) at [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF), sharing the same `3.34 GB` BF16 vision projector (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`) with Maya-L. Held-out KL divergence against Maya-L: **`0.0197`** (80 held-out sequences, 121K own tokens across 15 categories).
+- **Which PCs it suits:** for PCs where Maya-L does not fit — about `46 GB` of weights instead of `60 GB` (`56–64 GB` of VRAM + RAM in total recommended). Where Maya-L fits, it stays the default. Maya-M answers faster on Gorgon Halo (`+37%` plain, `+44%` with MTP) and the same on Halo + XTX.
+- **Measured performance on Maya-M (`maya-nemochonk`):**
+  - **AMD (HIP):** **Gorgon Halo + RX 7900 XTX mixed** `78.3 tok/s` plain / `100.2 tok/s` with MTP (`1,311 tok/s` 2K prompt); **Gorgon Halo (UMA)** `30.6 tok/s` plain / `44.6 tok/s` with MTP (`+37%` / `+44%` over Maya-L; `624 tok/s` 2K prompt); **RX 7900 XTX alone** `54.1 tok/s` plain / `71.0 tok/s` with MTP (`1,430 tok/s` cold / `1,211 tok/s` warm 2K prompt).
+  - **NVIDIA (CUDA, built for Volta and newer `sm_70+`):** tested on NVIDIA L4 (`sm_89`).
+  - **Intel Arc (SYCL):** tested on Windows 11 (Arc B580).
+- **Install:** `./setup.sh --model nemochonk-maya-m` (Windows: `START-MAYA.bat --model nemochonk-maya-m`), or install from the **Models** page in the browser.
+
+### Fixes
+- **Fixed:** Windows NVIDIA (CUDA) build of the Mistral engine on PCs with a non-UTF-8 system code page (#1832, thanks ajb3296).
+
+## v1.2.24 - 2026-12-18
+
+Major speed-ups for **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** across AMD, Intel Arc, and NVIDIA; adaptive MTP drafting with fast suffix prompt lookup; thinking-budget controls; **19 engine robustness fixes**; **16 setup, API, and dashboard user-path fixes**; and full IQ/K-quant runtime support ready for smaller Mistral 5 Nano quants coming in a follow-up release. Default answers for DeepSeek-V4.1-Flash and other existing models are unchanged from v1.2.23.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) speed-ups
+Measured on lossless **Maya-L** (`60.0 GB` MXFP4 + BF16 + inline MTP + `3.34 GB` vision):
+- **AMD (HIP):**
+  - **Gorgon Halo + RX 7900 XTX mixed:** `79.5` tok/s plain (`+34%` vs `59.3` in v1.2.23) / `101.2` med (`136.8` peak) with MTP (`+20%` med / `+38%` peak vs `84.0` / `99.3`), `3,672` tok/s 2K prompt (`+27%` vs `2,887`), `3,233` tok/s 8K prompt. Driven by coherent flag synchronization, dual-stream HIP graph capture, parallel MTP expert splitting, graphed MTP helper, 2-token HIP WMMA MQA, and fused BF16 norms/FFN.
+  - **Gorgon Halo (unified memory):** `22.4` tok/s plain (`+8%` vs `20.7`) / `30.9` med (`37.9` peak) with MTP, `1,449` tok/s 2K prompt (`+55%` vs `934`), `1,400` tok/s 8K prompt. Driven by swizzled RDNA3.5 BF16 WMMA, upgraded chunk-parallel WY Gated-Delta-Product prefill, 2-token HIP WMMA MQA, and fused BF16 decode/norm kernels.
+  - **RX 7900 XTX alone (24 GB VRAM + RAM offload):** `57.2` tok/s plain (`+45%` vs `39.6`) / `84.1` med (`101.3` peak) with MTP (`+58%` vs `53.2` / `63.9`), `1,899` tok/s 2K prompt (`+45%` vs `1,309`), `1,816` tok/s 8K prompt. Driven by overlapped CPU+GPU RAM-resident MoE with L3/CCD-aware worker placement, startup `.nc_eprof` hot-expert preloading (`tools/nemochonk/refresh_nc_profile.py`), and fused BF16 decode kernels.
+- **Intel Arc (SYCL) and WSL2 setup:**
+  - **Arc B580 12 GB (64 GB RAM), Windows 11:** `28.6` tok/s warm plain (up to `33.1`; `~3.4×` vs `8.5` in v1.2.23) / `31.6` med (`39.7–43.1` peak) with MTP (`2.6–3.3×` vs `12.3` / `13.1`), `310` tok/s 2K prompt / `309` tok/s 8K prompt (`345` warm). Driven by native Xe2 SG=16 BF16 & MXFP4 decode kernels, native Xe2 XMX dense/MoE prefill (when oneMKL is absent), hybrid CPU+GPU RAM-resident MoE, startup `.nc_eprof` hot-expert preloading, and Win32 virtual-memory prefetching.
+  - **Arc B580 12 GB, Linux / WSL2:** `5.2` med (`6.3` warm) tok/s plain / `10.8` med (`12.4` peak, up to `18.2` with `.nc_eprof`) with MTP (`~4.9×` vs `2.2` / `2.6` in v1.2.23, even when reading from `/mnt/c` 9p in a 31 GiB VM), via direct OS-cached `mmap` Tier-2 CPU MoE reads and persistent staging pools. Setup now defaults WSL2 installs to native Linux ext4 (`~/maya-models`), offers to copy existing Windows model files across, and prints `.wslconfig` memory guidance without modifying your file.
+- **NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100 1, 2, or 3 cards):**
+  - Ported `maya-ds4` CUDA speed-ups (PDL, VMM peer all-reduce, pipelined FP16 host all-reduce, uneven TP shares, `ldcs`/2-row BF16/`sm_80` MMA, and P2P pipeline graphs) plus opt-in exact 3-term Ozaki-2 tensor-core GDP WY prefill (`MAYA_NC_GDP_WY=ozaki`).
+  - Measured on Maya-L: **3× V100 (`TP=3`)** `108.2` tok/s plain (`+24%` vs `87.4` in v1.2.23) / `140.3` med (`148.8` peak) with MTP (`+17%` med vs `120.0`), `1,329` tok/s 2K prompt (`+15%` vs `1,154`), `1,347` tok/s 8K prompt (`134.6` / `139.1` tok/s MTP on vision); **2× V100 (`PP=2`)** `64.7` plain / `91.2` med (`122.3` peak) with MTP (`+9%` peak vs `112.1`), `1,521` tok/s 2K prompt (`+18%` vs `1,292`), `1,398` tok/s 8K prompt; **1× V100 offload** (`CPU MoE` on, measured under a 12-thread single-socket thermal cap) `41.4` tok/s warm plain with `.nc_eprof` (`28.4` cold / `31.6` med / `43.7` peak MTP), `978` tok/s 2K prompt (`+6.5%` vs `918`), `898` tok/s 8K prompt.
+- **Adaptive MTP drafting and suffix prompt lookup (`maya-nemochonk`):** cost-aware draft depth with automatic widening/trimming, fused full-accept catchup, and fast suffix prompt lookup for repeated code and document spans. Greedy answers remain bit-exact with drafting off on the same machine and expert placement (`MTP on == off`).
+- **IQ/K-quant runtime ready (`maya-nemochonk`):** added CUDA, HIP, SYCL, and AVX2+FMA CPU kernels for all 10 IQ/K expert types plus packed `Q8_0` dense weights and `Q6_K` embeddings, preparing the engine for smaller Mistral 5 Nano quants (Maya-M / Maya-S) in a follow-up release. Their setup and Models-page entries stay hidden until those quant files are published.
+
+### Fixes and improvements
+- **Thinking budget and answer reserve for Mistral 5 Nano:** added `thinking_budget` / `reasoning_budget`, `answer_reserve`, and Anthropic `thinking.budget_tokens` support so long thinking passes stop in time to leave room for the final answer. Also fixed disabled thinking (`enable_thinking=false`, `reasoning_effort="none"`, Anthropic `thinking.type="disabled"`) so answers are no longer trapped inside `reasoning_content`.
+- **16 user-path fixes across setup, APIs, Models page, Monitor, and Settings:**
+  - Added `--backend cpu` and `-DMAYA_NEMOCHONK_ONLY=ON` standalone CPU build support (compiles only the 17 `maya-nemochonk` source files).
+  - Fixed NVIDIA cards with `<23 GB` VRAM being wrongly checked against GLM-5.3-Flash memory rules during Mistral 5 Nano setup; fixed AMD HIP vision enablement and Intel `--gpus` preservation during setup.
+  - Raised Mistral 5 Nano context limits in the server API and UI up to 1 M tokens; fixed Models-page settings saves, partial `mmproj` download resume with SHA-256 verification, and `[TOOL_CALLS]` malformed-JSON recovery; added Mistral 5 Nano entries to the Monitor and Settings UI.
+- **19 engine robustness and safety fixes (`maya-nemochonk`, `serve/nemochonk_vision.py`):**
+  - Hardened GGUF, `mmproj`, model `hparams`, and `.ncslots` state parsers against truncated headers and integer overflows; closed POSIX file descriptors right after `mmap` on multi-shard models so `ulimit -n` is not exhausted.
+  - Added 64 MP / 16,384 px decompression-bomb guards before decoding images and 256 MiB caps on MMI1 payloads and the vision cache, plus 32-bit index overflow and sync checks in GPU vision kernels.
+  - Fixed GPU sequence/staging OOM leaks, unchecked cuBLAS status returns, `serve_session` unwind aborts, `--parallel` OOM isolation, picture KV cache keys (`GENI` vs `GEN`), and `DirectFile` `STATX_DIOALIGN` / `O_CLOEXEC` handling.
+
+## v1.2.23 - 2026-12-18
+
+**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** support on its own native engine (`maya-nemochonk`) with text, pictures, and built-in MTP drafting across NVIDIA, AMD, and Intel; **DeepSeek-V4.1-Flash-1214 Maya-M** in setup and the Models page; and fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**. Default answers for existing models across all backends are unchanged from v1.2.22.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **New model and engine (`maya-nemochonk`, base engine and CUDA speed-ups by @needmorevram).** Runs
+  [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  — a 95 B parameter (7 B active) hybrid Gated-Delta-Product / sparse-attention MoE model (512 experts, top-10, up to
+  1 M context) with built-in MTP speculative drafting, text and pictures.
+- **Lossless Maya-L files and BF16 vision tower:** two GGUF shards (`60.0 GB` total, MXFP4 routed experts + BF16 dense
+  weights + inline MTP, byte-identical to Mistral's original weights) plus the `3.34 GB` BF16 Pixtral vision projector
+  (`vision/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`, loaded on demand with zero persistent VRAM between
+  pictures) at
+  [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF),
+  installed with `--setup --model nemochonk-maya-l`.
+- **Hardware support and measured performance across NVIDIA, AMD, and Intel:**
+  - **NVIDIA (CUDA):** built for Volta and newer (`sm_70+`); tested on Tesla V100 (1, 2, or 3 cards), and by
+    @needmorevram on RTX 3090 + RTX 5060 Ti. Includes weighted uneven tensor-parallel sharding (`TP=3` on three GPUs),
+    `P2P-f16` Reduce-Scatter / All-Gather all-reduce, packed Q8_0 and fused kernels, CUDA graphs, MTP drafting, faster
+    attention lookups while writing (batched DSA indexer and Split-K FlashDecoding, by @needmorevram), much faster
+    prompt reading on NVIDIA (tensor-core MoE / indexer and pooled workspace, by @needmorevram), chunk-parallel WY
+    Gated-Delta-Product prefill, and 3-tier VRAM/RAM/SSD expert offload with O_DIRECT/LRU caching and hybrid CPU+GPU
+    in-place computation of experts kept in system RAM on platforms where it tested faster (by @needmorevram). Measured
+    on Maya-L: **3× V100 (`TP=3`)** `87.4` tok/s plain / `120.0` med (`155.4` peak) with MTP (`1,154` tok/s 2K prompt);
+    **2× V100 (`TP=2`)** `79.4` / `105.3` med (`135.8` peak; `1,617` tok/s 2K); **2× V100 (`PP=2`)** `62.9` / `89.9`
+    med (`112.1` peak; `1,292` tok/s 2K); **3× V100 (`PP=3`)** `61.4` (`1,284` tok/s 2K); **1× V100 offload** `44.5` /
+    `62.5` med (`77.5` peak; `918` tok/s 2K).
+  - **AMD (HIP):** tested on Ryzen AI Max unified-memory APUs (Gorgon Halo, direct-reading weights in unified memory
+    with zero double counting, RDNA3.5 BF16 WMMA and chunk-parallel WY GDP prefill), mixed APU + discrete Radeon
+    setups (discrete GPU lead with shortcut-overlapped APU expert helper, HIP MQA FlashAttention, and grouped WMMA
+    MXFP4 MoE, tested on Gorgon Halo + RX 7900 XTX), and standalone discrete Radeon cards (tested on RX 7900 XTX with
+    async SDMA staging, hybrid CPU+GPU RAM-resident expert compute, parallel O_DIRECT SSD offload, and dynamic
+    hot-expert VRAM caching). Measured on Maya-L: **Gorgon Halo** `20.7` tok/s plain / `31.8` med (`38.3` peak) with
+    MTP (`934` tok/s 2K prompt); **Halo + RX 7900 XTX mixed** `59.3` / `84.0` med (`99.3` peak; `2,887` tok/s 2K);
+    **RX 7900 XTX alone** `39.6` / `53.2` med (`63.9` peak; `1,309` tok/s 2K).
+  - **Intel Arc (SYCL):** tested on Intel Arc B580 12 GB (64 GB RAM) under Windows 11 and Linux / WSL2 with oneMKL
+    XMX prefill, chunk-parallel WY GDP prefill, 3-tier VRAM/RAM/SSD offload, dynamic hot-expert caching, vision, and
+    MTP drafting. Measured on Maya-L: **Arc B580 Windows 11** `8.5` tok/s warm plain / `12.3` med (`13.1` peak) with
+    MTP (`84.4` tok/s cold first-touch 2K prompt; up to `283–412` tok/s warm OS cache); **Arc B580 WSL2** (31 GiB VM
+    RAM reading model over `/mnt/c` 9p) `1.8–2.2` tok/s plain / `2.2` med (`2.6` peak) with MTP (`47.0` tok/s 2K
+    prompt; most of the WSL2 gap comes from reading the model from the Windows drive over `/mnt/c` and from WSL2's
+    default memory limit, so a copy on the Linux disk and a larger WSL2 memory limit help).
+- **Thinking length note:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens
+  at the default level): leave `max_tokens` unset or at `8,192` or more, or pick a lower thinking level.
+
+### Fixes and improvements
+- **Added DeepSeek-V4.1-Flash-1214 Maya-M to setup and the Models page** (`--model deepseek-1214-maya-m`). Six-file
+  IQ3_XXS split (about 172 GB of weights in memory plus the shared 161 GB Q6_K n-gram tables on the SSD, 2-bit DSpark
+  drafter, and BF16 vision tower — about 0.086 KL, closest to full precision of the three), automatically reusing
+  existing 1214 n-gram tables via hard links on NVIDIA and AMD.
+- **Fixed: Monitor memory reporting on unified-memory APUs (`maya-ds4`).** On unified-memory systems (such as AMD Strix
+  Halo and Gorgon Halo), the expert read-ahead budget is now re-clamped after GPU memory allocation so `VRAM + RAM`
+  cannot exceed physical memory, expert sizes are reported in GiB to match the rest of the dashboard, Linux tracks live
+  OS page-cache residency (`mincore`), and the Monitor automatically labels unified GPU memory, BIOS carve-outs,
+  evictable file cache, and mixed APU + discrete GPU setups.
+- **DeepSeek-V4.1-Flash-1214 Maya-S on Intel Arc (experimental).** Setup and `--model deepseek-1214-maya-s` now support
+  Maya-S on discrete Intel Arc GPUs alongside Maya-XS, and automatically reuse Maya-XS's verified 161 GB Q6_K n-gram
+  tables via hard links when both are installed.
+- **Fixed: uneven GGUF tensor-parallel splits now catch unaligned expert slices at start-up** (#1815, reported by
+  @Ekgardt-E). Under `MAYA_DS4_TP_GGUF_UNEVEN=1` or `DS4_TP_SHARES`, `maya-ds4` now enforces the 64-column expert kernel
+  tile alignment (`BN = 64`) during load — falling back to the widest working `--tp` with a clear warning (or failing at
+  start with `MAYA_DS4_TP_ERROR=1` / invalid `DS4_TP_SHARES`) instead of failing every request — and reports
+  `"gguf win_experts failed"` rather than `"exl3 win_experts failed"` on the GGUF path.
+- **Fixed: hand-made DeepSeek GGUF packs no longer show as EXL3** (#1813, reported by @harment). When
+  `installer.ds4_quant` is missing from a DeepSeek config, `tools/maya_quants.py` now reads the real pack metadata
+  (`ds4.txt`) and paths instead of defaulting to `"exl3"` and parsing a `bpw` figure from the folder name.
+- **Fixed: CUDA `sm_60` (Tesla P100 / Quadro GP100) builds of `maya-ds4` GGUF and IQ kernels** (#1818 by @Mitsuru-F07).
+  Included the existing `sm_60` `__dp4a` fallback header in `ds4_gguf.cu` and `ds4_iq.cu`; `sm_61` and newer GPUs, AMD
+  HIP, and Intel SYCL are completely unchanged.
+- **Fixed: `MAYA_ABLATE_CAPTURE` no longer deadlocks under `--tp 2` on `maya-ds4`** (#1760, reported by @olobarius).
+  The cross-stream capture hook now syncs outside the process-wide mutex and writes only from the lead TP member,
+  keeping tensor-parallel captures deadlock-free with identical outputs.
+- **Fixed: multi-GPU CUDA graph capture failure handling and diagnostics (`MAYA_DS4_GRAPHS=1`)** (#1728, reported by
+  @tanutanu56). `maya-ds4` now logs per-member `cudaStreamBeginCapture`/`cudaStreamEndCapture` codes and handles,
+  unwinds any secondary stream left capturing, clears sticky errors, disarms graphs cleanly, and finishes the request
+  eagerly instead of leaking errors into subsequent calls.
+- **DeepSeek-V4.1-Flash-1214 3-bit unsloth GGUFs** (`UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`) are no longer listed in the
+  setup picker or the Models page; they still work when added by name or by hand, and existing installs keep working.
+
+### Opt-ins
+- **Native FITQ 1.0 support for DeepSeek-V4.1-Flash (`maya-ds4`)** (#1804 by @needmorevram). Adds opt-in FITQ 1.0
+  weight packing (`tools/ds4/pack_fitq.py`), AVX-512/AVX2/scalar CPU kernels, and NVIDIA CUDA (`sm_80+` / `sm_70`
+  fallback) kernels for FITQ-packed DeepSeek models. Default non-FITQ DeepSeek models and AMD HIP / Intel SYCL builds
+  are unchanged.
+- **Concurrency drafting gate for DeepSeek: `MAYA_DS4_DRAFT_MAX=<n>`** (#1816, #1817 by @hajekt2; default `0`, unchanged
+  behavior). Under `--parallel`, when more than `n` conversations want a draft in the same step, the engine drops drafts
+  for that round and runs one token per conversation — allowing hosts that benefit from drafting at 1–2 conversations
+  to avoid multi-pass drafting overhead at 4–8 parallel conversations.
+
+### Contributors
+Thanks to @needmorevram (`maya-nemochonk`, #1804), @Ekgardt-E (#1815), @hajekt2 (#1816, #1817), @harment (#1813), @Mitsuru-F07 (#1818), @olobarius (#1760) and @tanutanu56 (#1728).
+
+## v1.2.22 - 2026-12-17
+
+Fixes and reliability release for **DeepSeek-V4.1-Flash**, the **server**, and **Qwen4-35B-A3B**: AMD start-up no
+longer stops when a default speed-up's self-check differs on another compiler, stronger default agent loop protection
+for repeated multi-tool calls, third-party 1214 EXL3 pack fixes, two-GPU helper and integrated-GPU guards, Windows AMD
+build fixes, start-time `--drafting` overrides, Pascal `MAYA_Q4_GPU_DECMM=0`, graceful engine shutdown, cleaner
+DeepSeek model pickers, and two community opt-ins. Default answers across all backends are unchanged from v1.2.21.
+
+### Fixes and improvements
+- **AMD start-up no longer stops when a default speed-up's self-check differs** (#1803, reported by @Cass67). When a
+  newer ROCm/LLVM build produces a different result on a backend-default start-up self-check, `maya-ds4` now turns
+  that speed-up off with one clear warning and continues on the exact reference path with identical answers. Explicitly
+  enabling a speed-up (for example `MAYA_DS4_HC_MSN=1`) still stops on a mismatch.
+- **Improved agent loop guard for repeated multi-tool batches, on by default** (#1777 reported by @0xcrstn; #1794 by
+  @DailyDisco). Catches stuck calls inside repeating multi-tool turns even when another call in the same batch keeps
+  changing, warns first, and blocks only the stuck calls while leaving working calls available.
+- **Fixed: malformed or namespaced tool names no longer crash the request handler** (#1749 by @yeze). Invalid tool
+  entries or unsupported tool names now return a clean HTTP 400 error instead of dropping the connection.
+- **Fixed: third-party DeepSeek-V4.1-Flash-1214 EXL3 packs** (#1741 by @DoktorMincs, #1759 by @olobarius). Packing now
+  drops unused official FP8 Engram weights when a third-party quant provides its own, and accepts third-party drafter
+  bit-width layouts during pack checks.
+- **Fixed: two-GPU helper mode failing on a VRAM-reserve restart** (#1802 by @ShockWaveFlash). Restarting a two-GPU
+  helper setup after a reserve shortfall now clears stale per-run helper settings so both engines start cleanly.
+- **Fixed: integrated-GPU direct-read guard with `DS4_LAND=1`** (#1752, reported by @ZeyuanLuo). Direct-reading
+  integrated GPUs now refuse landing-slot placement and conflicting pinned-store modes so weights in VRAM stay intact.
+- **Fixed: Windows AMD (HIP) test builds failing to link** (#1782, reported by @noctrex). Fixed `__cpu_model` link
+  errors under MSVC-targeted Windows Clang builds in DeepSeek and Hy4 tests.
+- **Fixed: `--drafting` now applies on start without re-running `--setup`.** Passing `--drafting` with an existing
+  saved config updates that config directly (or prints a plain warning on backends where the chosen mode is not
+  available).
+- **Fixed: `MAYA_Q4_GPU_DECMM=0` now also covers Pascal integer decode paths in Qwen4** (#1756, reported by
+  @ptobiasdiaz). Default paths on Volta and newer GPUs are unchanged.
+- **Fixed: graceful engine shutdown restored** (#1751 by @yeze). Separated request cancellation from engine shutdown so
+  stopping or reloading an engine runs its full shutdown path.
+- **DeepSeek-V4.1-Flash-1017 third-party GGUFs** (unsloth's 1017 GGUFs and orcarouter's abliterated Mix-128G / Mix-256G)
+  are no longer listed in the setup picker or the Models page; they still work when added by name or by hand, and
+  existing installs keep working.
+- **DeepSeek-V4.1-Flash-1214 low-bit unsloth GGUFs** (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`) are no longer
+  listed in the setup picker or the Models page; they still work when added by name or by hand, and existing installs
+  keep working.
+- **CI:** skipped a CUDA-only Qwen4 test file in the HIP compatibility check.
+
+### Opt-ins
+- **Cleaner CPU-lane IQ activation handling** (#1769 by @oscarlius). Avoids duplicate activation quantization when
+  `MAYA_DS4_LANE_PAR_QUANT=1` is enabled, including alongside `MAYA_DS4_LANE_XQ=1`.
+- **AVX2 shuffle path for half-integer EXL3 CPU bitrates** (#1799 by @gopinath87607). Extends `MAYA_EXL3_AVX2_SHUF=1`
+  to 1.5, 2.5 and 3.5 bpw EXL3 CPU weights with bit-exact results.
+
+### Contributors
+Thanks to @0xcrstn (#1777), @Cass67 (#1803), @DailyDisco (#1794), @DoktorMincs (#1741), @gopinath87607 (#1799),
+@noctrex (#1782), @olobarius (#1759), @oscarlius (#1769), @ptobiasdiaz (#1756), @ShockWaveFlash (#1802), @yeze (#1749,
+#1751) and @ZeyuanLuo (#1752).
+
+## v1.2.21 - 2026-12-16
+
+AMD speed release for **DeepSeek-V4.1-Flash**: faster prompt reading and writing by default on AMD RDNA 3 GPUs with
+identical answers, a faster helper mode for an AMD Gorgon Halo with a discrete AMD card, and an opt-in fast prompt
+mode. NVIDIA, Intel and CPU setups are unchanged.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Faster by default on AMD RDNA 3 (HIP), with identical answers.** On the AMD Gorgon Halo's built-in GPU,
+  DeepSeek-V4.1-Flash-1214 Maya-XS now reads prompts at **384 / 621 tokens/s** (2K / 8K; 304 / 519 in v1.2.20,
+  +26% / +20%) and writes at **40.1 tokens/s** (39.1 in v1.2.20), with the same greedy answers as v1.2.20. The engine
+  adapts to each GPU and its free memory, and every new default can be switched off on its own.
+- **Opt-in fast prompt mode on AMD RDNA 3: `DS4_PROMPT_FAST=1`.** On the Gorgon Halo it reads prompts at
+  **502 tokens/s at 2K and 847 tokens/s at 8K** (+65% / +63% over v1.2.20), with the same answer quality on our
+  50-text check.
+- **Faster helper mode for an AMD Gorgon Halo with a discrete AMD card** (`DS4_HELPER`). With an RX 7900 XTX helping the
+  Gorgon Halo, prompts are read at **602 tokens/s at 2K and 1,093 tokens/s at 8K** (+45% / +60% over v1.2.20). The
+  helper's memory is now sized automatically (`DS4_HELPER_GB=auto`).
+- **New, opt-in on Linux: `--setup --ds4-calibrate-layout`** compares the single-GPU, split and helper layouts on a PC
+  with an AMD APU and discrete AMD cards, and keeps the fastest one it confirms.
+- Setup now also finds ROCm's rocBLAS and hipBLASLt libraries when ROCm ships them in nested folders.
+
+## v1.2.20 - 2026-12-16
+
+Hotfix for **DeepSeek-V4.1-Flash** and **Qwen4-35B-A3B**: concurrent conversations on NVIDIA, Windows multi-GPU
+out-of-memory on copied experts, Windows CPU-lane worker contention, literal image tags in messages, mixed EXL3 packs,
+DeepSeek-V4.1-Flash-1214 Maya-S in setup, the Maya-XS download pin, Qwen4 FITQ on Pascal GPUs, and the Qwen4
+UD-Q5_K_XL checksum.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Added DeepSeek-V4.1-Flash-1214 Maya-S to setup and the Models page** (`--model deepseek-1214-maya-s`). Six-file
+  split with ~149 GB of weights to place in memory (plus the 161 GB Q6_K n-gram tables read from the SSD), sharing the
+  2-bit DSpark drafter and BF16 vision tower with Maya-XS. Setup suggests Maya-S on PCs with enough memory and Maya-XS
+  on smaller ones.
+- **Fix for wrong answers when running several conversations at once on NVIDIA** (#1743, reported with a reproducer by
+  @hajekt2; awaiting the reporter's confirmation). With `--parallel` above 1 and long prompts, concurrent
+  conversations could interfere with one another during generation. Each launch now keeps its own per-conversation
+  inputs, leaving single-conversation answers unchanged.
+- **Fixed: out-of-memory errors on the first prompt and long load times on Windows PCs with multiple NVIDIA GPUs**
+  (#918 reported by @paull325; #1774 reported by @DAIKICHI-PSC and @jakromm). Pinning copied CPU-lane experts in RAM is
+  now off by default on Windows when using more than one NVIDIA GPU, avoiding Windows's per-process pinning cap; set
+  `DS4_COPY_PIN=1` to force it on. Linux, single-GPU Windows, AMD and Intel setups are unchanged.
+- **Fixed: Windows CPU-lane worker contention when checking `DS4_IQ_AVX2`** (#1525, found with @Zonnery's
+  measurements). The CPU lane now reads `DS4_IQ_AVX2` once at startup instead of on every work chunk across worker
+  threads, avoiding Windows's process-wide environment lock during decode.
+- **Fixed: third-party EXL3 packs that keep some attention weights in FP16 or BF16** (#1740 by @DoktorMincs, #1766 by
+  @gopinath87607, confirmed in #1771 by @yv84). Mixed-format batches now dispatch EXL3 and dense matrices separately,
+  while uniform EXL3 and GGUF packs take the same path as before.
+- **Updated the DeepSeek-V4.1-Flash-1214 Maya-XS download pin** for fresh installs. Existing verified local copies
+  continue to work without re-downloading.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Fixed: garbled FITQ answers on NVIDIA Pascal GPUs (such as P104-100 / GTX 10-series) when drafting is enabled**
+  (#1756, reported by @ptobiasdiaz; cause confirmed and patch tested by @NotebookKiller). Multi-token projection
+  kernels that require compute capability 7.0 or newer are now skipped below 7.0, falling back to the compatible
+  multi-token kernel. Volta and newer GPUs are unchanged.
+- **Fixed: fresh installs of `UD-Q5_K_XL` failing their checksum since v1.2.12.** Setup now accepts both published
+  SHA-256 hashes of part 1 (the pinned revision and the repository's current copy), so new downloads and existing
+  installs both verify.
+
+### Server
+- **Fixed: a literal `<｜deepseek_image｜>` tag in text no longer returns HTTP 400 on DeepSeek-V4.1-Flash-1214**
+  (#1770, reported by @DikiyLifter). Literal placeholder text in user, assistant, reasoning or tool messages is kept as
+  ordinary characters, while real image inputs continue to work as before.
+
+## v1.2.19 - 2026-12-15
+
+Hotfix for **GLM-5.3-Flash on Windows PCs with several NVIDIA cards**.
+
+### GLM-5.3-Flash (`maya`)
+- **Fixed: GLM-5.3-Flash answers at full speed again on Windows with several NVIDIA cards** (#1696, traced to its
+  cause by @anyezhixie, confirmed by @Coldcelestial and @checkpoint51677). On Windows the engine checks whether the
+  cards are done without pausing between checks, as up to v1.2.13; on every system a wait now ends as soon as the cards
+  are done.
+
+## v1.2.18 - 2026-12-15
+
+Hotfix for **DeepSeek-V4.1-Flash on AMD Ryzen AI Max (Strix Halo / Gorgon Halo) under Linux** when the BIOS sets a
+large amount of memory aside for the graphics.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Fixed: fewer experts in graphics memory after updating to v1.2.17.** On a Ryzen AI Max PC whose BIOS gives the
+  graphics a large dedicated share (for example 96 GB), v1.2.17 counted that memory as if it came out of the PC's
+  remaining RAM and placed far fewer experts in it, reading more of them from the SSD instead. The
+  engine now reads how much memory is dedicated to the graphics and limits only the shared part, so these PCs place
+  their experts as in v1.2.16 again. PCs where the graphics share the system RAM keep v1.2.17's safer loading.
+  Workaround for v1.2.17: `MAYA_DS4_UMA_CAP=0` in the config's environment.
+
+## v1.2.17 - 2026-12-15
+
+**DeepSeek-V4.1-Flash-1214** on Maya: DeepSeek's new checkpoint with Maya's own **Maya-XS** GGUF and all nine of
+unsloth's 1214 GGUFs, under its own name in the setup and on the Models page; DeepSeek on **Intel Arc** (experimental);
+faster prompt reading for DeepSeek on NVIDIA, a safer default on AMD Ryzen AI Max PCs with a Radeon card, and fixes
+from the community.
+
+### DeepSeek-V4.1-Flash-1214 (`maya-ds4`)
+- **New model: DeepSeek-V4.1-Flash-1214** (748 B, MIT, up to 1M context, reads pictures). Its own entry in the setup's
+  model list and on the Models page (`./setup.sh --model deepseek-1214`, or `deepseek-1214-maya-xs` for Maya-XS
+  directly). Existing DeepSeek-V4.1-Flash-1017 installs and configs are not changed.
+- **Maya-XS** ([peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)):
+  first in the list and recommended on every PC; about 121 GB in memory for the model, its DSpark drafter and the
+  vision tower, with the n-gram tables read from the SSD (about 283 GB to download). Its default sampling is the
+  page's Balanced preset (temperature 0.6, top-p 0.95, top-k 20); a request's own values always win.
+- **unsloth's nine 1214 GGUFs** listed below Maya-XS, smallest first (UD-IQ1_S to UD-Q8_K_XL; also by name, e.g.
+  `--model deepseek-1214-ud-iq1_m`). For each, only the model files come from unsloth's repo: the n-gram tables (one
+  161 GB copy shared by all), the DSpark drafter and the vision tower come from Maya's. Not offered on Intel GPUs yet.
+- **Refusal ablation for DeepSeek-V4.1-Flash-1214 Maya-XS:** Maya's own direction file is in the model's repo; the
+  setup downloads it and the Models page shows its switch. It is off until you switch it on (the Models page, or a
+  request's `"ablate"`), and with it off the answers are the same as before. On our held-out test prompts (thinking
+  off) the share of refused requests went from 98% to 2%, with no refusals of ordinary requests with it on or off.
+- **The 1214 prompt format:** parallel tool calls, a reasoning effort as a number (1-100) or a word, and system
+  messages in the middle of a conversation, exactly as DeepSeek's own encoder writes them.
+- Measured on three Tesla V100s (`./maya.sh --bench`, Maya-XS, DSpark drafting on): prompt reading 475 tokens/s (2K)
+  and 842 tokens/s (8K), answers 58.3 tokens/s.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`) on Intel Arc (experimental, Windows and WSL2)
+- **DeepSeek runs on discrete Intel Arc cards** (A- and B-series), under Windows and under Linux through WSL2, with the
+  1214 Maya-XS GGUF and its n-gram tables: text, pictures, tool calls and thinking, one conversation at a time
+  (`./maya.sh --backend intel --model deepseek-1214-maya-xs`; Windows: `START-MAYA.bat` with the same options). The
+  experts that do not fit in the card's VRAM and the PC's RAM are read from the SSD, so it starts with 64 GB of RAM.
+- Tested on one Arc B580 12 GB with Maya-XS of 1214: the same greedy answers token for token under Windows 11 and
+  WSL2. Under WSL2 Intel's GPU runtime 26.x is needed (the setup says how to install it); under Windows the driver
+  prepares the engine's GPU programs once, during the first answer (10-15 minutes on a B580; the setup says so).
+- Not yet on Intel: more than one GPU, and EXL3 quants. Integrated Intel graphics are refused with a message.
+
+### DeepSeek engine (`maya-ds4`, every DeepSeek checkpoint)
+- **Faster prompt reading on NVIDIA:** on three V100s DeepSeek reads prompts 11% faster at 2K tokens and 6% faster at
+  8K than v1.2.16 (`./maya.sh --bench --compare`).
+- **AMD Ryzen AI Max (Halo) beside a Radeon card:** the setup now recommends the processor's own GPU alone for
+  DeepSeek (the split with the discrete card could run out of memory while loading), and the engine keeps the memory
+  such a GPU shares with the PC in mind while it loads. The split stays selectable.
+- **AMD:** a restarted engine waits until the old one has ended and its memory is back, and an engine that was
+  restarting when the server stopped no longer outlives it.
+- **CUDA graphs stay on** with `MAYA_DS4_GRAPHS=1` (#1720 by @meteorite6; part of #1728).
+- **Windows:** an opt-in read queue for the experts (`DS4_IO_IOCP=1`), and small uploads that no longer wait behind
+  big copies (#1717 by @meteorite6).
+- **RAM store (`--ssd-cache`)** holds more experts of a mixed-format GGUF in the same RAM, and an opt-in mode lets the
+  GPU read the store directly (`DS4_STORE_PIN=1`) (#1716 by @meteorite6).
+- **IQ1_S experts on the CPU** take a shorter AVX-512 VNNI path with the same results, bit for bit (#1719 by
+  @meteorite6).
+- **Prompt lookup drafting** starts with a small table and grows it only for long conversations (#1715 by @meteorite6).
+- **Packing your own 1214 EXL3 quant** (`tools/ds4/pack.py`) works with `fp8_dense.py`'s dense file (#1734 by
+  @olobarius) and points at 1214's own vision tower and n-gram tables.
+- Downloads of other publishers' files keep working when a publisher rewrites its repo's history (the same files are
+  taken from its main branch only when their size and sha256 match).
+
+### Everything else
+- **`MAYA_NO_OPEN=1`** keeps the browser from opening when the server is ready; the web page is still served (idea by
+  @DarkCodeWizard, #1721).
+- **`./maya.sh --bench`** measures prompt reading cold, so a cached conversation no longer makes it look faster (#1713).
+- Qwen4 setup: says why a part of the n-gram table is skipped, and `--check-file` points to `--ple` where it is
+  needed (#1711).
+- Qwen4: a build warning on non-IMMA builds removed (#1726).
+- CI: a Windows MSVC + CUDA build of `maya-ds4` on every change.
+
+### Known behaviour
+- Answers at temperature 0 (greedy) can differ between two runs of the same question where two next words are almost
+  equally likely.
+- On Linux, a Radeon RX 7900 card (gfx1100) needs ROCm's rocBLAS kernels for gfx1100: the setup warns when they are
+  missing (`[!] ROCm's rocBLAS Tensile library ... has no kernels for gfx1100`); install the package it names.
+
+### Contributors
+Thanks to @meteorite6 (#1715, #1716, #1717, #1719, #1720), @olobarius (#1734) and @DarkCodeWizard (#1721).
+
 ## v1.2.16 - 2026-12-13
 
 Hotfix for **Qwen4-35B-A3B** (`maya-qwen4moe`) on multi-GPU PCIe setups with ACS/IOMMU enabled (#1712 by @tenkun0317, fixes #1710).
